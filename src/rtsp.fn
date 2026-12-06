@@ -1,0 +1,202 @@
+package wfd
+
+import std.parse
+import std.text
+import texts
+
+// One RTSP message: a request when `Method` is set, a response otherwise.
+struct Message {
+    // The method of a request, such as `OPTIONS`.
+    Method String
+    // The target of a request, such as `*` or an `rtsp://` address.
+    Target String
+    // The status code of a response.
+    Status u64
+    // The header lines, without the first line.
+    Head String
+    // The body, as long as `Content-Length` says.
+    Body String
+
+    // Returns the value of a header, the first one whose name matches
+    // without regard to case; nothing when it is missing.
+    fn Header(self, name String) String {
+        header(self.Head, name)
+    }
+
+    // Returns the sequence number the message carries, 0 without one.
+    fn Sequence(self) u64 {
+        const value = parse.U64(self.Header("CSeq")) else {
+            return 0
+        }
+        value
+    }
+
+    // Tells whether the message is a request.
+    fn IsRequest(self) bool {
+        self.Method != ""
+    }
+}
+
+// What `Next` found at the front of the bytes received so far.
+struct Taken {
+    // Whether a whole message was there.
+    Found bool
+    // The message, when one was found.
+    Message Message
+    // What follows the message, or everything while none was found.
+    Rest String
+}
+
+// Takes the first whole message out of `data`; `Found` stays false while
+// part of it has not arrived.
+fn Next(data String) Result<Taken, String> {
+    const split = texts.Cut(data, "\r\n\r\n")
+    if !split.Found {
+        if text.ByteLen(data) > 65536 return .Err("an RTSP head too long")
+        return .Ok(waiting(data))
+    }
+    var length u64 = 0
+    const given = header(split.Before, "Content-Length")
+    if given != "" {
+        const size = parse.U64(given) else {
+            return .Err("an RTSP message gives a bad length")
+        }
+        length = size
+    }
+    if length > 1048576 return .Err("an RTSP body too long")
+    if text.ByteLen(split.After) < length return .Ok(waiting(data))
+    const first = texts.Cut(split.Before, "\r\n")
+    const message = startOf(first.Before, first.After) else reason {
+        return .Err(reason)
+    }
+    const read = Message {
+        Method = text.Copy(message.Method)
+        Target = text.Copy(message.Target)
+        Status = message.Status
+        Head = text.Copy(message.Head)
+        Body = texts.Slice(split.After, 0, length)
+    }
+    .Ok(Taken {
+        Found = true
+        Message = read
+        Rest = texts.Slice(split.After, length, text.ByteLen(split.After))
+    })
+}
+
+fn copied(message Message) Message {
+    Message {
+        Method = text.Copy(message.Method)
+        Target = text.Copy(message.Target)
+        Status = message.Status
+        Head = text.Copy(message.Head)
+        Body = text.Copy(message.Body)
+    }
+}
+
+fn waiting(data String) Taken {
+    Taken {
+        Found = false
+        Message = Message {
+            Method = ""
+            Target = ""
+            Status = 0
+            Head = ""
+            Body = ""
+        }
+        Rest = text.Copy(data)
+    }
+}
+
+fn startOf(line String, head String) Result<Message, String> {
+    const fields = texts.Fields(texts.Trim(line))
+    if fields.Len() < 2 return .Err("not an RTSP message")
+    if text.StartsWith(fields.At(0), "RTSP/") {
+        const code = parse.U64(fields.At(1)) else {
+            return .Err("an RTSP status that is not a number")
+        }
+        return .Ok(Message {
+            Method = ""
+            Target = ""
+            Status = code
+            Head = text.Copy(head)
+            Body = ""
+        })
+    }
+    if fields.Len() != 3 || !text.StartsWith(fields.At(2), "RTSP/") {
+        return .Err("not an RTSP request")
+    }
+    .Ok(Message {
+        Method = text.Copy(fields.At(0))
+        Target = text.Copy(fields.At(1))
+        Status = 0
+        Head = text.Copy(head)
+        Body = ""
+    })
+}
+
+fn header(head String, name String) String {
+    const lines = texts.Split(head, 10)
+    const wanted = texts.Lower(name)
+    var index = 0
+    while index < lines.Len() {
+        const line = texts.Trim(lines.At(index))
+        index += 1
+        const halves = texts.Cut(line, ":")
+        if halves.Found && texts.Lower(texts.Trim(halves.Before)) == wanted {
+            return texts.Trim(halves.After)
+        }
+    }
+    ""
+}
+
+// Writes a request; `headers` are whole lines, each ending in CR LF.
+fn request(
+    method String,
+    target String,
+    sequence u64,
+    headers String,
+    body String
+) String {
+    var out = method + " " + target + " RTSP/1.0\r\nCSeq: " +
+        texts.FormatUnsigned(sequence, 10) + "\r\n" + headers
+    if body != "" {
+        out = out + "Content-Type: text/parameters\r\nContent-Length: " +
+            texts.FormatUnsigned(text.ByteLen(body), 10) + "\r\n"
+    }
+    out + "\r\n" + body
+}
+
+// Writes a response to the request numbered `sequence`.
+fn response(status String, sequence u64, headers String) String {
+    "RTSP/1.0 " + status + "\r\nCSeq: " + texts.FormatUnsigned(sequence, 10) +
+        "\r\n" + headers + "\r\n"
+}
+
+// Reads `text/parameters`: one `name: value` per line. Returns the value
+// of `name`, nothing when the body does not hold it.
+fn Parameter(body String, name String) String {
+    const lines = texts.Split(body, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = texts.Trim(lines.At(index))
+        index += 1
+        const halves = texts.Cut(line, ":")
+        if halves.Found && texts.Trim(halves.Before) == name {
+            return texts.Trim(halves.After)
+        }
+    }
+    ""
+}
+
+// Tells whether a parameters body names `name`, with or without a value.
+fn Names(body String, name String) bool {
+    const lines = texts.Split(body, 10)
+    var index = 0
+    while index < lines.Len() {
+        const line = texts.Trim(lines.At(index))
+        index += 1
+        const halves = texts.Cut(line, ":")
+        if texts.Trim(halves.Before) == name return true
+    }
+    false
+}

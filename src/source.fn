@@ -1,0 +1,336 @@
+package wfd
+
+import std.text
+import texts
+
+// The TCP port a Wi-Fi Display source listens on for its receiver.
+fn ControlPort() u64 {
+    7236
+}
+
+// How many seconds a session lives without a keepalive.
+fn SessionTimeout() u64 {
+    30
+}
+
+fn optionsAsked() u64 {
+    1
+}
+
+fn formatsAsked() u64 {
+    2
+}
+
+fn formatSet() u64 {
+    3
+}
+
+fn setupTriggered() u64 {
+    4
+}
+
+fn served() String {
+    "org.wfa.wfd1.0, SETUP, TEARDOWN, PLAY, PAUSE, GET_PARAMETER, SET_PARAMETER"
+}
+
+fn parametersTarget() String {
+    "rtsp://localhost/wfd1.0"
+}
+
+// The source side of a Wi-Fi Display session over the RTSP connection a
+// receiver opened: capability exchange, the trigger of the session and
+// its keepalives. Sockets stay with the caller, which hands over what the
+// receiver sent and writes back what this returns.
+struct Source {
+    host String
+    width u64
+    height u64
+    serverPort u64
+    session String
+    inbox String
+    sequence u64
+    answered bool
+    asked bool
+    receiverPort u64
+    chosen Choice
+    settled bool
+    playing bool
+    ended bool
+    keyAsked bool
+
+    // Writes the first request, which the source sends as soon as the
+    // receiver connects.
+    fn Start(&self) String {
+        request(
+            "OPTIONS",
+            "*",
+            optionsAsked(),
+            "Require: org.wfa.wfd1.0\r\n",
+            ""
+        )
+    }
+
+    // Takes what the receiver sent and returns what to write back, which
+    // may be nothing. Fails when the receiver refuses the session or
+    // speaks something else.
+    fn Take(&self, data String) Result<String, String> {
+        self.inbox = self.inbox + data
+        var out = ""
+        while true {
+            const taken = Next(self.inbox) else reason {
+                return .Err(reason)
+            }
+            if !taken.Found break
+            self.inbox = text.Copy(taken.Rest)
+            const message = copied(taken.Message)
+            if message.IsRequest() {
+                out = out + self.answer(message)
+                continue
+            }
+            const next = self.heard(message) else reason {
+                return .Err(reason)
+            }
+            out = out + next
+        }
+        .Ok(out)
+    }
+
+    fn heard(&self, message Message) Result<String, String> {
+        const number = message.Sequence()
+        if number > setupTriggered() || number == 0 return .Ok("")
+        if message.Status != 200 {
+            const status = texts.FormatUnsigned(message.Status, 10)
+            return .Err("the receiver answered " + status)
+        }
+        if number == optionsAsked() {
+            self.answered = true
+            return .Ok(self.askFormats())
+        }
+        if number == formatsAsked() return self.settle(message.Body)
+        if number == formatSet() {
+            return .Ok(self.parameters(
+                    setupTriggered(),
+                    "wfd_trigger_method: SETUP\r\n"
+                ))
+        }
+        .Ok("")
+    }
+
+    fn askFormats(&self) String {
+        if !self.answered || !self.asked || self.sequence > 0 return ""
+        self.sequence = formatsAsked()
+        request(
+            "GET_PARAMETER",
+            parametersTarget(),
+            formatsAsked(),
+            "",
+            "wfd_video_formats\r\nwfd_client_rtp_ports\r\n"
+        )
+    }
+
+    fn settle(&self, body String) Result<String, String> {
+        const choice = Choose(
+            Parameter(body, "wfd_video_formats"),
+            self.width,
+            self.height
+        ) else reason {
+            return .Err(reason)
+        }
+        const ports = Parameter(body, "wfd_client_rtp_ports")
+        const fields = texts.Fields(ports)
+        if fields.Len() < 2 return .Err("the receiver gives no RTP port")
+        const port = texts.ParseUnsigned(fields.At(1), 10, 16) else {
+            return .Err("the receiver gives a bad RTP port")
+        }
+        if port == 0 return .Err("the receiver gives no RTP port")
+        self.receiverPort = port
+        self.chosen = choice
+        self.settled = true
+        const settings = "wfd_video_formats: " + choice.Format() + "\r\n" +
+            "wfd_presentation_URL: rtsp://" + self.host +
+            "/wfd1.0/streamid=0 none\r\n" +
+            "wfd_client_rtp_ports: RTP/AVP/UDP;unicast " +
+            texts.FormatUnsigned(port, 10) + " 0 mode=play\r\n"
+        .Ok(self.parameters(formatSet(), settings))
+    }
+
+    fn parameters(&self, number u64, body String) String {
+        self.sequence = number
+        request("SET_PARAMETER", parametersTarget(), number, "", body)
+    }
+
+    fn answer(&self, message Message) String {
+        const number = message.Sequence()
+        const method = text.Copy(message.Method)
+        if method == "OPTIONS" {
+            self.asked = true
+            const public = "Public: " + served() + "\r\n"
+            return response("200 OK", number, public) + self.askFormats()
+        }
+        if method == "SETUP" return self.setUp(message)
+        if method == "SET_PARAMETER" {
+            if Names(message.Body, "wfd_idr_request") {
+                self.keyAsked = true
+            }
+            return response("200 OK", number, "")
+        }
+        if method == "GET_PARAMETER" return response("200 OK", number, "")
+        self.playback(method, number)
+    }
+
+    fn setUp(&self, message Message) String {
+        const port = clientPort(message.Header("Transport"))
+        if port > 0 {
+            self.receiverPort = port
+        }
+        const ports = texts.FormatUnsigned(self.serverPort, 10) + "-" +
+            texts.FormatUnsigned(self.serverPort + 1, 10)
+        const lasting = texts.FormatUnsigned(SessionTimeout(), 10)
+        const client = texts.FormatUnsigned(self.receiverPort, 10)
+        response(
+            "200 OK",
+            message.Sequence(),
+            "Session: " + self.session + ";timeout=" + lasting + "\r\n" +
+            "Transport: RTP/AVP/UDP;unicast;client_port=" + client +
+            ";server_port=" + ports + "\r\n"
+        )
+    }
+
+    fn playback(&self, method String, number u64) String {
+        const session = "Session: " + self.session + "\r\n"
+        if method == "PLAY" {
+            self.playing = true
+            self.keyAsked = true
+            return response("200 OK", number, session + "Range: npt=now-\r\n")
+        }
+        if method == "PAUSE" {
+            self.playing = false
+            return response("200 OK", number, session)
+        }
+        if method == "TEARDOWN" {
+            self.playing = false
+            self.ended = true
+            return response("200 OK", number, session)
+        }
+        const allowed = "Allow: " + served() + "\r\n"
+        response("405 Method Not Allowed", number, allowed)
+    }
+
+    // Tells whether the receiver asked to play and not to pause since.
+    fn Playing(self) bool {
+        self.playing
+    }
+
+    // Tells whether the receiver tore the session down.
+    fn Ended(self) bool {
+        self.ended
+    }
+
+    // Returns the UDP port the receiver takes the stream on.
+    fn ReceiverPort(self) u64 {
+        self.receiverPort
+    }
+
+    // Returns the stream the source settled on; only meaningful once the
+    // receiver plays.
+    fn Chosen(self) Choice {
+        self.chosen
+    }
+
+    // Tells once whether a key frame is due: when play starts and when the
+    // receiver asks for one.
+    fn TakeKeyRequest(&self) bool {
+        const asked = self.keyAsked
+        self.keyAsked = false
+        asked
+    }
+
+    // Writes the keepalive a source sends while the session lives, every
+    // few seconds less than `SessionTimeout`.
+    fn KeepAlive(&self) String {
+        self.next()
+        request(
+            "GET_PARAMETER",
+            parametersTarget(),
+            self.sequence,
+            "Session: " + self.session + "\r\n",
+            ""
+        )
+    }
+
+    // Writes the request that asks the receiver to tear the session down;
+    // it answers with a TEARDOWN of its own.
+    fn Teardown(&self) String {
+        self.next()
+        request(
+            "SET_PARAMETER",
+            parametersTarget(),
+            self.sequence,
+            "Session: " + self.session + "\r\n",
+            "wfd_trigger_method: TEARDOWN\r\n"
+        )
+    }
+
+    fn next(&self) void {
+        if self.sequence < setupTriggered() {
+            self.sequence = setupTriggered()
+        }
+        self.sequence += 1
+    }
+}
+
+// Reads the receiver's RTP port from the Transport header of a SETUP.
+fn clientPort(transport String) u64 {
+    const parts = texts.Split(transport, 59)
+    var index = 0
+    while index < parts.Len() {
+        const part = texts.Trim(parts.At(index))
+        index += 1
+        if !text.StartsWith(part, "client_port=") continue
+        const range = texts.Cut(texts.Cut(part, "=").After, "-")
+        const port = texts.ParseUnsigned(range.Before, 10, 16) else {
+            return 0
+        }
+        return port
+    }
+    0
+}
+
+// Starts a session with a receiver: `host` is the source's own address on
+// the link, the picture is `width` by `height`, the stream leaves from UDP
+// `serverPort`, and `session` is the identifier the receiver echoes.
+fn NewSource(
+    host String,
+    width u64,
+    height u64,
+    serverPort u64,
+    session String
+) own Source {
+    own Source {
+        host = text.Copy(host)
+        width = width
+        height = height
+        serverPort = serverPort
+        session = text.Copy(session)
+        inbox = ""
+        sequence = 0
+        answered = false
+        asked = false
+        receiverPort = 0
+        chosen = Choice {
+            Mode = Mode {
+                Table = 0
+                Index = 0
+                Width = 0
+                Height = 0
+                Rate = 0
+            }
+            Profile = 0
+            Level = 0
+        }
+        settled = false
+        playing = false
+        ended = false
+        keyAsked = false
+    }
+}

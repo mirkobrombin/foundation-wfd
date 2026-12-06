@@ -1,0 +1,275 @@
+package wfd
+
+import std.text
+import texts
+
+fn ok(sequence String, headers String, body String) String {
+    var out = "RTSP/1.0 200 OK\r\nCSeq: " + sequence + "\r\n" + headers
+    if body != "" {
+        out = out + "Content-Type: text/parameters\r\nContent-Length: " +
+            texts.FormatUnsigned(text.ByteLen(body), 10) + "\r\n"
+    }
+    out + "\r\n" + body
+}
+
+fn sinkFormats() String {
+    "00 00 03 10 0001ffff 1fffffff 00001fff 00 0000 0000 10 none none"
+}
+
+test "messages are read whole, one after the other" {
+    const data = "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: " +
+        "org.wfa.wfd1.0\r\n\r\n" +
+        "RTSP/1.0 200 OK\r\ncseq: 7\r\nContent-Length: 5\r\n\r\nhello" +
+        "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 3\r\n" +
+        "Content-Length: 9\r\n\r\nwfd_"
+    const first = Next(data) else reason {
+        panic(reason)
+    }
+    expect(first.Found)
+    expect(first.Message.IsRequest())
+    expect(first.Message.Method == "OPTIONS")
+    expect(first.Message.Target == "*")
+    expect(first.Message.Sequence() == 1)
+    expect(first.Message.Header("require") == "org.wfa.wfd1.0")
+    const second = Next(first.Rest) else reason {
+        panic(reason)
+    }
+    expect(second.Found)
+    expect(!second.Message.IsRequest())
+    expect(second.Message.Status == 200)
+    expect(second.Message.Sequence() == 7)
+    expect(second.Message.Body == "hello")
+    const third = Next(second.Rest) else reason {
+        panic(reason)
+    }
+    expect(!third.Found)
+    expect(text.StartsWith(third.Rest, "GET_PARAMETER"))
+    match Next("HTTP/1.1 200 OK\r\n\r\n") {
+        Ok(found): panic("took an HTTP response")
+        Err(reason): {}
+    }
+    match Next("GET / HTTP/1.1\r\n\r\n") {
+        Ok(found): panic("took an HTTP request")
+        Err(reason): {}
+    }
+}
+
+test "parameters are read by name" {
+    const body = "wfd_video_formats: 00 00 01 01 00000001 00000000 00000000 " +
+        "00 0000 0000 00 none none\r\n" +
+        "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 19000 0 mode=play\r\n" +
+        "wfd_idr_request\r\n"
+    expect(Parameter(body, "wfd_client_rtp_ports") == "RTP/AVP/UDP;unicast " +
+        "19000 0 mode=play")
+    expect(Parameter(body, "wfd_audio_codecs") == "")
+    expect(Names(body, "wfd_idr_request"))
+    expect(!Names(body, "wfd_audio_codecs"))
+}
+
+test "the stream fits what the receiver decodes" {
+    const full = Choose(sinkFormats(), 1920, 1080) else reason {
+        panic(reason)
+    }
+    expect(full.Profile == ConstrainedHigh())
+    expect(full.Mode.Table == CeaTable())
+    expect(full.Mode.Index == 7)
+    expect(full.Mode.Rate == 30)
+    expect(full.Level == 4)
+    expect(full.Format() == "00 00 02 04 00000080 00000000 00000000 00 0000 " +
+        "0000 00 none none")
+    const tall = Choose(sinkFormats(), 1920, 1200) else reason {
+        panic(reason)
+    }
+    expect(tall.Mode.Table == VesaTable())
+    expect(tall.Mode.Width == 1680)
+    expect(tall.Mode.Height == 1050)
+    expect(tall.Format() == "00 00 02 04 00000000 04000000 00000000 00 0000 " +
+        "0000 00 none none")
+    const small = Choose(sinkFormats(), 1366, 768) else reason {
+        panic(reason)
+    }
+    expect(small.Mode.Table == VesaTable())
+    expect(small.Mode.Index == 12)
+    expect(small.Level == 2)
+    const basic = Choose(
+        "00 00 01 01 00000001 00000000 00000000 00 0000 0000 00 none none",
+        1920,
+        1080
+    ) else reason {
+        panic(reason)
+    }
+    expect(basic.Profile == ConstrainedBaseline())
+    expect(basic.Mode.Width == 640)
+    expect(basic.Level == 1)
+    const second = Choose(
+        "01 00 01 01 00000001 00000000 00000000 00 0000 0000 00 none none, " +
+        "02 04 00000080 00000000 00000000 00 0000 0000 00 none none",
+        1920,
+        1080
+    ) else reason {
+        panic(reason)
+    }
+    expect(second.Profile == ConstrainedHigh())
+    expect(second.Mode.Width == 1920)
+    match Choose("none", 1920, 1080) {
+        Ok(found): panic("chose a mode of a receiver without video")
+        Err(reason): {}
+    }
+    match Choose("00 00 01 01 00000100 00000000 00000000 00 0000 0000 00 " +
+        "none none", 1920, 1080) {
+        Ok(found): panic("chose a mode past the receiver's level")
+        Err(reason): {}
+    }
+}
+
+test "a source leads the receiver from options to play and teardown" {
+    var source = NewSource("192.168.49.1", 1920, 1080, 7416, "5ee5a1")
+    const first = source.Start()
+    expect(first == "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: " +
+        "org.wfa.wfd1.0\r\n\r\n")
+    const options = ok("1", "Public: org.wfa.wfd1.0, GET_PARAMETER, " +
+        "SET_PARAMETER\r\n", "") +
+        "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n"
+    const second = source.Take(options) else reason {
+        panic(reason)
+    }
+    expect(text.StartsWith(second, "RTSP/1.0 200 OK\r\nCSeq: 1\r\nPublic: " +
+            "org.wfa.wfd1.0, SETUP"))
+    const asked = text.Copy(texts.Cut(second, "\r\n\r\n").After)
+    expect(asked == "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\n" +
+        "CSeq: 2\r\n" +
+        "Content-Type: text/parameters\r\nContent-Length: 41\r\n\r\n" +
+        "wfd_video_formats\r\nwfd_client_rtp_ports\r\n")
+    const formats = ok(
+        "2",
+        "",
+        "wfd_video_formats: " + sinkFormats() + "\r\n" +
+        "wfd_client_rtp_ports: RTP/AVP/UDP;unicast 19000 0 mode=play\r\n"
+    )
+    const half = text.ByteLen(formats) / 2
+    const none = source.Take(texts.Slice(formats, 0, half)) else reason {
+        panic(reason)
+    }
+    expect(none == "")
+    const tail = texts.Slice(formats, half, text.ByteLen(formats))
+    const third = source.Take(tail) else reason {
+        panic(reason)
+    }
+    const settings = Next(third) else reason {
+        panic(reason)
+    }
+    expect(settings.Found)
+    expect(settings.Message.Method == "SET_PARAMETER")
+    expect(settings.Message.Sequence() == 3)
+    expect(Parameter(settings.Message.Body, "wfd_video_formats") ==
+        "00 00 02 04 00000080 00000000 00000000 00 0000 0000 00 none none")
+    expect(Parameter(settings.Message.Body, "wfd_presentation_URL") ==
+        "rtsp://192.168.49.1/wfd1.0/streamid=0 none")
+    expect(Parameter(settings.Message.Body, "wfd_client_rtp_ports") ==
+        "RTP/AVP/UDP;unicast 19000 0 mode=play")
+    const fourth = source.Take(ok("3", "", "")) else reason {
+        panic(reason)
+    }
+    const trigger = Next(fourth) else reason {
+        panic(reason)
+    }
+    expect(trigger.Message.Sequence() == 4)
+    expect(Parameter(trigger.Message.Body, "wfd_trigger_method") == "SETUP")
+    const fifth = source.Take(ok("4", "", "")) else reason {
+        panic(reason)
+    }
+    expect(fifth == "")
+    expect(!source.Playing())
+    const setup = source.Take(
+        "SETUP rtsp://192.168.49.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 2\r\n" +
+        "Transport: RTP/AVP/UDP;unicast;client_port=19002-19003\r\n\r\n"
+    ) else reason {
+        panic(reason)
+    }
+    const setupReply = Next(setup) else reason {
+        panic(reason)
+    }
+    expect(setupReply.Message.Status == 200)
+    expect(setupReply.Message.Sequence() == 2)
+    expect(setupReply.Message.Header("Session") == "5ee5a1;timeout=30")
+    expect(setupReply.Message.Header("Transport") ==
+        "RTP/AVP/UDP;unicast;client_port=19002;server_port=7416-7417")
+    expect(source.ReceiverPort() == 19002)
+    const play = source.Take(
+        "PLAY rtsp://192.168.49.1/wfd1.0/streamid=0 RTSP/1.0\r\nCSeq: 3\r\n" +
+        "Session: 5ee5a1\r\n\r\n"
+    ) else reason {
+        panic(reason)
+    }
+    expect(text.StartsWith(play, "RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: " +
+            "5ee5a1\r\n"))
+    expect(source.Playing())
+    expect(source.Chosen().Mode.Width == 1920)
+    expect(source.TakeKeyRequest())
+    expect(!source.TakeKeyRequest())
+    const key = source.Take(
+        "SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 4\r\n" +
+        "Content-Type: text/parameters\r\nContent-Length: 17\r\n\r\n" +
+        "wfd_idr_request\r\n"
+    ) else reason {
+        panic(reason)
+    }
+    expect(key == "RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n")
+    expect(source.TakeKeyRequest())
+    const alive = Next(source.KeepAlive()) else reason {
+        panic(reason)
+    }
+    expect(alive.Message.Method == "GET_PARAMETER")
+    expect(alive.Message.Sequence() == 5)
+    expect(alive.Message.Header("Session") == "5ee5a1")
+    const kept = source.Take(ok("5", "", "")) else reason {
+        panic(reason)
+    }
+    expect(kept == "")
+    const ending = Next(source.Teardown()) else reason {
+        panic(reason)
+    }
+    expect(ending.Message.Sequence() == 6)
+    expect(Parameter(ending.Message.Body, "wfd_trigger_method") == "TEARDOWN")
+    const gone = source.Take(
+        ok("6", "", "") +
+        "TEARDOWN rtsp://192.168.49.1/wfd1.0/streamid=0 RTSP/1.0\r\n" +
+        "CSeq: 5\r\nSession: 5ee5a1\r\n\r\n"
+    ) else reason {
+        panic(reason)
+    }
+    expect(text.StartsWith(gone, "RTSP/1.0 200 OK\r\nCSeq: 5\r\n"))
+    expect(source.Ended())
+    expect(!source.Playing())
+}
+
+test "a receiver that refuses ends the session" {
+    var source = NewSource("192.168.49.1", 1280, 720, 7416, "1")
+    discard source.Start()
+    match source.Take("RTSP/1.0 406 Not Acceptable\r\nCSeq: 1\r\n\r\n") {
+        Ok(found): panic("went on after a refusal")
+        Err(reason): expect(reason == "the receiver answered 406")
+    }
+    var other = NewSource("192.168.49.1", 1280, 720, 7416, "1")
+    discard other.Start()
+    const out = other.Take(
+        ok("1", "", "") + "OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n"
+    ) else reason {
+        panic(reason)
+    }
+    expect(text.Contains(out, "CSeq: 2"))
+    match other.Take(ok("2", "", "wfd_video_formats: none\r\n")) {
+        Ok(found): panic("went on with a receiver without video")
+        Err(reason): {}
+    }
+}
+
+test "a request the source does not serve is refused" {
+    var source = NewSource("192.168.49.1", 1280, 720, 7416, "1")
+    const record = "RECORD rtsp://x RTSP/1.0\r\nCSeq: 9\r\n\r\n"
+    const out = source.Take(record) else reason {
+        panic(reason)
+    }
+    expect(text.StartsWith(out, "RTSP/1.0 405 Method Not Allowed\r\nCSeq: " +
+            "9\r\n"))
+}

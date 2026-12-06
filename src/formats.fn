@@ -1,0 +1,382 @@
+package wfd
+
+import std.text
+import texts
+
+// The profile bit of Constrained Baseline in `wfd_video_formats`.
+fn ConstrainedBaseline() u64 {
+    1
+}
+
+// The profile bit of Constrained High in `wfd_video_formats`.
+fn ConstrainedHigh() u64 {
+    2
+}
+
+// The table of CEA resolutions in `wfd_video_formats`.
+fn CeaTable() u64 {
+    0
+}
+
+// The table of VESA resolutions in `wfd_video_formats`.
+fn VesaTable() u64 {
+    1
+}
+
+// The table of handheld resolutions in `wfd_video_formats`.
+fn HandheldTable() u64 {
+    2
+}
+
+fn ceaModes() String {
+    "640x480p60 720x480p60 720x480i60 720x576p50 720x576i50 1280x720p30 " +
+        "1280x720p60 1920x1080p30 1920x1080p60 1920x1080i60 1280x720p25 " +
+        "1280x720p50 1920x1080p25 1920x1080p50 1920x1080i50 1280x720p24 " +
+        "1920x1080p24"
+}
+
+fn vesaModes() String {
+    "800x600p30 800x600p60 1024x768p30 1024x768p60 1152x864p30 1152x864p60 " +
+        "1280x768p30 1280x768p60 1280x800p30 1280x800p60 1360x768p30 " +
+        "1360x768p60 1366x768p30 1366x768p60 1280x1024p30 1280x1024p60 " +
+        "1400x1050p30 1400x1050p60 1440x900p30 1440x900p60 1600x900p30 " +
+        "1600x900p60 1600x1200p30 1600x1200p60 1680x1024p30 1680x1024p60 " +
+        "1680x1050p30 1680x1050p60 1920x1200p30 1920x1200p60"
+}
+
+fn handheldModes() String {
+    "800x480p30 800x480p60 854x480p30 854x480p60 864x480p30 864x480p60 " +
+        "640x360p30 640x360p60 960x540p30 960x540p60 848x480p30 848x480p60"
+}
+
+fn modesOf(table u64) texts.List {
+    if table == CeaTable() return texts.Fields(ceaModes())
+    if table == VesaTable() return texts.Fields(vesaModes())
+    texts.Fields(handheldModes())
+}
+
+// One resolution and frame rate a receiver takes, and where it sits in
+// the tables.
+struct Mode {
+    // The table the mode is in: `CeaTable`, `VesaTable` or
+    // `HandheldTable`.
+    Table u64
+    // The bit of the mode in its table.
+    Index u64
+    // The width in pixels.
+    Width u64
+    // The height in pixels.
+    Height u64
+    // The frames a second.
+    Rate u64
+}
+
+// The video stream a source settles on: a mode, the profile bit and the
+// level bit of `wfd_video_formats`.
+struct Choice {
+    // The resolution and frame rate.
+    Mode Mode
+    // `ConstrainedHigh` or `ConstrainedBaseline`.
+    Profile u64
+    // The level bit: 1 for 3.1, 2 for 3.2, 4 for 4, 16 for 4.2.
+    Level u64
+
+    // Writes the value of `wfd_video_formats` that names this choice and
+    // nothing else.
+    fn Format(self) String {
+        var tables = texts.NewList()
+        var table u64 = 0
+        while table < 3 {
+            var mask u64 = 0
+            if table == self.Mode.Table {
+                mask = shifted(self.Mode.Index)
+            }
+            tables.Append(hexOf(mask, 8))
+            table += 1
+        }
+        "00 00 " + hexOf(self.Profile, 2) + " " + hexOf(self.Level, 2) + " " +
+            texts.Join(tables, " ") + " 00 0000 0000 00 none none"
+    }
+}
+
+fn shifted(index u64) u64 {
+    var value u64 = 1
+    var left = index
+    while left > 0 {
+        value = value * 2
+        left -= 1
+    }
+    value
+}
+
+fn hexOf(value u64, digits u64) String {
+    var out = texts.FormatUnsigned(value, 16)
+    while text.ByteLen(out) < digits {
+        out = "0" + out
+    }
+    out
+}
+
+// What one mode in the tables reads as; `Progressive` is false for the
+// interlaced ones, which a screen is never sent as.
+struct modeText {
+    Valid bool
+    Progressive bool
+    Width u64
+    Height u64
+    Rate u64
+}
+
+fn readMode(value String) modeText {
+    const none = modeText {
+        Valid = false
+        Progressive = false
+        Width = 0
+        Height = 0
+        Rate = 0
+    }
+    const size = texts.Cut(value, "x")
+    if !size.Found return none
+    const rest = text.Copy(size.After)
+    var progressive = true
+    var split = texts.Cut(rest, "p")
+    if !split.Found {
+        split = texts.Cut(rest, "i")
+        progressive = false
+    }
+    if !split.Found return none
+    const width = texts.ParseUnsigned(size.Before, 10, 16) else {
+        return none
+    }
+    const height = texts.ParseUnsigned(split.Before, 10, 16) else {
+        return none
+    }
+    const rate = texts.ParseUnsigned(split.After, 10, 8) else {
+        return none
+    }
+    modeText {
+        Valid = true
+        Progressive = progressive
+        Width = width
+        Height = height
+        Rate = rate
+    }
+}
+
+// The lowest level bit whose limits hold a mode, 0 past level 4.2.
+fn levelFor(width u64, height u64, rate u64) u64 {
+    const blocks = ((width + 15) / 16) * ((height + 15) / 16)
+    const speed = blocks * rate
+    if blocks <= 3600 && speed <= 108000 return 1
+    if blocks <= 5120 && speed <= 216000 return 2
+    if blocks <= 8192 && speed <= 245760 return 4
+    if blocks <= 8704 && speed <= 522240 return 16
+    0
+}
+
+// One H.264 entry of a receiver's `wfd_video_formats`.
+struct codec {
+    profiles u64
+    level u64
+    cea u64
+    vesa u64
+    handheld u64
+}
+
+fn readCodec(fields texts.List, from i32) Result<codec, String> {
+    if fields.Len() < from + 11 return .Err("a video format entry too short")
+    const profiles = hexField(fields.At(from)) else reason {
+        return .Err(reason)
+    }
+    const level = hexField(fields.At(from + 1)) else reason {
+        return .Err(reason)
+    }
+    const cea = hexField(fields.At(from + 2)) else reason {
+        return .Err(reason)
+    }
+    const vesa = hexField(fields.At(from + 3)) else reason {
+        return .Err(reason)
+    }
+    const handheld = hexField(fields.At(from + 4)) else reason {
+        return .Err(reason)
+    }
+    .Ok(codec {
+        profiles = profiles
+        level = level
+        cea = cea
+        vesa = vesa
+        handheld = handheld
+    })
+}
+
+fn hexField(value String) Result<u64, String> {
+    const read = texts.ParseUnsigned(value, 16, 32) else {
+        return .Err("a video format field that is not hexadecimal")
+    }
+    .Ok(read)
+}
+
+// Settles on the stream to send a receiver whose `wfd_video_formats` is
+// `formats`, for a picture of `width` by `height`: Constrained High when
+// the receiver decodes it, then the mode of exactly that size, else the
+// largest of the same shape that fits, else the largest that fits, else
+// the smallest; 30 frames a second before 60, and always one whose level
+// the receiver reaches.
+fn Choose(formats String, width u64, height u64) Result<Choice, String> {
+    const value = texts.Trim(formats)
+    if value == "" || value == "none" return .Err("the receiver takes no video")
+    const entries = texts.Split(value, 44)
+    var best = nothingPicked()
+    var index = 0
+    while index < entries.Len() {
+        const fields = texts.Fields(entries.At(index))
+        var from = 0
+        if index == 0 {
+            from = 2
+        }
+        index += 1
+        const entry = readCodec(fields, from) else reason {
+            return .Err(reason)
+        }
+        best = better(
+            best,
+            pickProfile(entry, ConstrainedHigh(), width, height)
+        )
+        best = better(
+            best,
+            pickProfile(entry, ConstrainedBaseline(), width, height)
+        )
+    }
+    if best.score == 0 return .Err("no mode of the receiver suits the stream")
+    .Ok(best.choice)
+}
+
+fn better(first picked, second picked) picked {
+    if second.score > first.score return second
+    first
+}
+
+fn nothingPicked() picked {
+    picked {
+        score = 0
+        choice = Choice {
+            Mode = Mode {
+                Table = 0
+                Index = 0
+                Width = 0
+                Height = 0
+                Rate = 0
+            }
+            Profile = 0
+            Level = 0
+        }
+    }
+}
+
+struct picked {
+    score u64
+    choice Choice
+}
+
+fn pickProfile(
+    entry codec,
+    profile u64,
+    width u64,
+    height u64
+) picked {
+    var out = nothingPicked()
+    if (entry.profiles & profile) == 0 return out
+    var table u64 = 0
+    while table < 3 {
+        var mask = entry.cea
+        if table == VesaTable() {
+            mask = entry.vesa
+        }
+        if table == HandheldTable() {
+            mask = entry.handheld
+        }
+        const wanted = wantedShape {
+            profile = profile
+            level = highest(entry.level)
+            width = width
+            height = height
+        }
+        out = better(out, pickTable(table, mask, wanted))
+        table += 1
+    }
+    out
+}
+
+// The receiver's profile and level, and the size of the picture.
+struct wantedShape {
+    profile u64
+    level u64
+    width u64
+    height u64
+}
+
+fn pickTable(table u64, mask u64, wanted wantedShape) picked {
+    var out = nothingPicked()
+    const modes = modesOf(table)
+    var position u64 = 0
+    var index = 0
+    while index < modes.Len() {
+        const read = readMode(modes.At(index))
+        index += 1
+        const bit = shifted(position)
+        position += 1
+        if (mask & bit) == 0 || !read.Valid || !read.Progressive continue
+        const level = levelFor(read.Width, read.Height, read.Rate)
+        if level == 0 || level > wanted.level continue
+        var score = fitScore(read, wanted.width, wanted.height)
+        if wanted.profile == ConstrainedHigh() {
+            score += 1000000000000000
+        }
+        out = better(out, picked {
+            score = score
+            choice = Choice {
+                Mode = Mode {
+                    Table = table
+                    Index = position - 1
+                    Width = read.Width
+                    Height = read.Height
+                    Rate = read.Rate
+                }
+                Profile = wanted.profile
+                Level = level
+            }
+        })
+    }
+    out
+}
+
+fn highest(levels u64) u64 {
+    var bit u64 = 16
+    while bit > 0 {
+        if (levels & bit) != 0 return bit
+        bit = bit / 2
+    }
+    0
+}
+
+fn rateScore(rate u64) u64 {
+    if rate == 30 return 99
+    if rate == 60 return 98
+    if rate == 25 return 60
+    if rate == 50 return 59
+    rate
+}
+
+fn fitScore(read modeText, width u64, height u64) u64 {
+    const area = read.Width * read.Height
+    const rate = rateScore(read.Rate)
+    if read.Width == width && read.Height == height {
+        return 400000000000000 + rate
+    }
+    const fits = read.Width <= width && read.Height <= height
+    if fits && read.Width * height == read.Height * width {
+        return 300000000000000 + area * 100 + rate
+    }
+    if fits return 200000000000000 + area * 100 + rate
+    100000000000000 + (10000000000 - area) * 100 + rate
+}
